@@ -1,0 +1,82 @@
+name: Release
+
+# Publishes @anseta/pay to npm when a version tag is pushed. Release commits and
+# tags arrive from the internal BCWResearch/anseta-pay-sdk release flow; nothing
+# is developed here. Authentication is npm Trusted Publishing (OIDC), so there is
+# no NPM_TOKEN to store or rotate, and every version carries a provenance statement.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the GitHub Release
+  id-token: write # mint the OIDC token npm verifies
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Tag must match package version
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "::error::tag v$TAG does not match package.json version $PKG"
+            exit 1
+          fi
+          echo "version=$PKG" >> "$GITHUB_OUTPUT"
+
+      - name: Package must be @anseta/pay
+        run: test "$(node -p "require('./package.json').name")" = "@anseta/pay"
+
+      - name: Refuse to republish an existing version
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          if npm view "@anseta/pay@$V" version >/dev/null 2>&1; then
+            echo "::error::@anseta/pay@$V is already published"
+            exit 1
+          fi
+
+      - name: CHANGELOG must describe this version
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          if ! awk -v v="$V" '$0 ~ "^## " v " " {f=1;next} f && /^## /{exit} f' CHANGELOG.md | grep -q '[^[:space:]]'; then
+            echo "::error::CHANGELOG has no entry for $V"
+            exit 1
+          fi
+
+      - run: pnpm run typecheck
+      - run: pnpm run test
+      - run: pnpm run build
+
+      # Trusted publishing needs npm 11.5.1 or later; pnpm does not do the OIDC
+      # exchange. Install and build with pnpm, publish with npm.
+      - name: Publish
+        run: |
+          npm install -g npm@latest
+          npm publish --access public --provenance
+
+      - name: Extract this version's changelog section
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          awk -v v="$V" '$0 ~ "^## " v " " {c=1;next} c && /^## /{exit} c' CHANGELOG.md > /tmp/notes.md
+          [ -s /tmp/notes.md ] || echo "No CHANGELOG entry found for $V." > /tmp/notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md
