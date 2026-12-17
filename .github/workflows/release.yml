@@ -4,28 +4,38 @@ name: Release
 # tags arrive from the internal BCWResearch/anseta-pay-sdk release flow; nothing
 # is developed here. Authentication is npm Trusted Publishing (OIDC), so there is
 # no NPM_TOKEN to store or rotate, and every version carries a provenance statement.
+# Least privilege per job: build reads, publish alone mints the OIDC token, github-release alone writes.
 
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write # create the GitHub Release
-  id-token: write # mint the OIDC token npm verifies
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  build:
+    name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      # No dependency cache: a release builds from a clean install
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - run: pnpm install --frozen-lockfile
 
@@ -38,24 +48,32 @@ jobs:
             echo "::error::tag v$TAG does not match package.json version $PKG"
             exit 1
           fi
+          if ! printf '%s' "$PKG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::$PKG is not a semver version"
+            exit 1
+          fi
           echo "version=$PKG" >> "$GITHUB_OUTPUT"
 
       - name: Package must be @anseta/pay
         run: test "$(node -p "require('./package.json').name")" = "@anseta/pay"
 
       - name: Refuse to republish an existing version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          V="${{ steps.version.outputs.version }}"
-          if npm view "@anseta/pay@$V" version >/dev/null 2>&1; then
-            echo "::error::@anseta/pay@$V is already published"
+          if npm view "@anseta/pay@$VERSION" version >/dev/null 2>&1; then
+            echo "::error::@anseta/pay@$VERSION is already published"
             exit 1
           fi
 
       - name: CHANGELOG must describe this version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          V="${{ steps.version.outputs.version }}"
-          if ! awk -v v="$V" '$0 ~ "^## " v " " {f=1;next} f && /^## /{exit} f' CHANGELOG.md | grep -q '[^[:space:]]'; then
-            echo "::error::CHANGELOG has no entry for $V"
+          mkdir -p "$RUNNER_TEMP/release"
+          awk -v v="$VERSION" 'f && /^## /{exit} f; $0 == "## " v || index($0, "## " v " ") == 1 || index($0, "## [" v "]") == 1 {f=1}' CHANGELOG.md > "$RUNNER_TEMP/release/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release/notes.md"; then
+            echo "::error::CHANGELOG has no entry for $VERSION"
             exit 1
           fi
 
@@ -63,20 +81,65 @@ jobs:
       - run: pnpm run test
       - run: pnpm run build
 
-      # Trusted publishing needs npm 11.5.1 or later; pnpm does not do the OIDC
-      # exchange. Install and build with pnpm, publish with npm.
-      - name: Publish
-        run: |
-          npm install -g npm@latest
-          npm publish --access public --provenance
+      # The build already ran; HUSKY=0 stops the prepare hook from writing git config
+      - name: Pack
+        env:
+          HUSKY: "0"
+        run: npm pack --pack-destination "$RUNNER_TEMP/release"
 
-      - name: Extract this version's changelog section
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # mint the OIDC token npm verifies
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+
+      # Trusted publishing needs npm 11.5.1 or later, pinned here; prereleases go to the next dist-tag, never latest
+      - name: Publish
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          V="${{ steps.version.outputs.version }}"
-          awk -v v="$V" '$0 ~ "^## " v " " {c=1;next} c && /^## /{exit} c' CHANGELOG.md > /tmp/notes.md
-          [ -s /tmp/notes.md ] || echo "No CHANGELOG entry found for $V." > /tmp/notes.md
+          npm install -g npm@11.21.3
+          DIST_TAG=latest
+          case "$VERSION" in *-*) DIST_TAG=next ;; esac
+          npm publish release/*.tgz --access public --provenance --tag "$DIST_TAG"
+
+  github-release:
+    name: GitHub Release
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          PRERELEASE=""
+          case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file release/notes.md $PRERELEASE
